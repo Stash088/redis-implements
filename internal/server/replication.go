@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,7 +188,7 @@ type replState struct {
 func newReplState(backlogSize int) *replState {
 	return &replState{
 		id:      newReplID(),
-		id2:     string(make([]byte, replIDLen)), // 40 zeros, like Redis
+		id2:     strings.Repeat("0", replIDLen), // 40 ASCII zeros, like Redis
 		db:      -1,
 		backlog: newReplBacklog(backlogSize),
 		reps:    make(map[*client]*replica),

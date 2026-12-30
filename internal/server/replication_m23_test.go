@@ -3,15 +3,20 @@ package server_test
 import (
 	"bufio"
 	"bytes"
+	"io"
 	"log"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/amir/redis-implements/internal/persist"
 	"github.com/amir/redis-implements/internal/resp"
+	"github.com/amir/redis-implements/internal/server"
+	"github.com/amir/redis-implements/internal/store"
 )
 
 // TestPartialResyncProtocol handshakes a second replica with the replication
@@ -86,16 +91,18 @@ func TestPartialResyncProtocol(t *testing.T) {
 // the master side: the replica reconnects and continues from the offset it
 // reached without repeating the full synchronization.
 func TestReplicaReconnectsPartially(t *testing.T) {
-	p := startReplPair(t, false)
+	// The master keeps the log of the resyncs: the partial acceptance is
+	// asserted below. The logger is installed before Serve and reset right
+	// before the drop, so the initial full sync is not in the captured log.
+	var logMu sync.Mutex
+	logBuf := &bytes.Buffer{}
+	p := startReplPairLogger(t, false, log.New(&lockedWriter{buf: logBuf, mu: &logMu}, "", 0))
 	p.waitLinkUp(t)
 	p.mc.cmd("SET", "before", "sync")
 	p.waitReplicaBulk(t, []string{"GET", "before"}, "sync")
-
-	// The master keeps the log of the resyncs: the partial acceptance is
-	// asserted below.
-	var logMu sync.Mutex
-	logBuf := &bytes.Buffer{}
-	p.master.SetLogger(log.New(&lockedWriter{buf: logBuf, mu: &logMu}, "", 0))
+	logMu.Lock()
+	logBuf.Reset()
+	logMu.Unlock()
 
 	// The address of the replica connection on the master side: CLIENT LIST
 	// shows the connection whose last command was the handshake.
@@ -134,6 +141,190 @@ func TestReplicaReconnectsPartially(t *testing.T) {
 	logMu.Lock()
 	defer logMu.Unlock()
 	t.Fatalf("the reconnect was not a partial resync:\n%s", logBuf.String())
+}
+
+// TestReplicaReconnectsPartiallyAfterBacklogRollover pushes more bytes than
+// the replication backlog holds through the stream before dropping the
+// replica connection. The replica must continue from its current offset (the
+// master still has the bytes since then in the backlog), not from the offset
+// of the original full sync, which rolled out of the window long ago: a stale
+// offset would turn the reconnect into a full resync.
+func TestReplicaReconnectsPartiallyAfterBacklogRollover(t *testing.T) {
+	var logMu sync.Mutex
+	logBuf := &bytes.Buffer{}
+	p := startReplPairLogger(t, false, log.New(&lockedWriter{buf: logBuf, mu: &logMu}, "", 0))
+	p.waitLinkUp(t)
+	logMu.Lock()
+	logBuf.Reset()
+	logMu.Unlock()
+
+	// More than the 1 MB backlog: twenty 100 KB values (~2 MB of stream).
+	big := strings.Repeat("x", 100*1024)
+	last := ""
+	for i := 0; i < 20; i++ {
+		key := "big:" + itoaRepl(int64(i))
+		p.mc.cmd("SET", key, big)
+		last = key
+	}
+	// Wait until the replica applied the last key: its offset is now at the
+	// end of the stream and the original offset is out of the backlog.
+	waitReplBulkWithDeadline(t, p, "GET", last, big, 10*time.Second)
+
+	info := string(p.mc.bulkWant("CLIENT", "LIST"))
+	addr := parseReplicaConnAddr(info)
+	if addr == "" {
+		t.Fatalf("CLIENT LIST holds no replica connection: %q", info)
+	}
+	if killed := p.mc.intWant("CLIENT", "KILL", "ADDR", addr); killed != 1 {
+		t.Fatalf("CLIENT KILL %s = %d, want 1", addr, killed)
+	}
+
+	p.mc.cmd("SET", "after", "sync")
+	waitReplBulkWithDeadline(t, p, "GET", "after", "sync", 15*time.Second)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		logMu.Lock()
+		logged := logBuf.String()
+		logMu.Unlock()
+		if strings.Contains(logged, "partial resync accepted") {
+			if strings.Contains(logged, "full resync") {
+				t.Fatalf("the reconnect repeated the full sync:\n%s", logged)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	t.Fatalf("the reconnect was not a partial resync:\n%s", logBuf.String())
+}
+
+// fakeReplMasterConn answers the handshake like a real Redis master and serves
+// a full sync. The first connection (failFirst) sends a malformed preamble so
+// the replica has to retry; a later one sends newline keepalives before the
+// RDB (the master's way of keeping a replica alive during BGSAVE), then the
+// RDB and a command.
+func fakeReplMasterConn(conn net.Conn, replID string, rdb []byte, psyncs chan<- string, failFirst bool) {
+	defer conn.Close()
+	rd := resp.NewReader(conn)
+	w := resp.NewWriter(conn)
+	for {
+		v, err := rd.ReadValue()
+		if err != nil {
+			return
+		}
+		if v.Kind != resp.KindArray || len(v.Array) == 0 {
+			continue
+		}
+		switch strings.ToLower(string(v.Array[0].Str)) {
+		case "ping":
+			w.WriteSimpleString("PONG")
+			w.Flush()
+		case "replconf":
+			w.WriteSimpleString("OK")
+			w.Flush()
+		case "psync":
+			args := make([]string, 0, len(v.Array))
+			for _, a := range v.Array[1:] {
+				args = append(args, string(a.Str))
+			}
+			psyncs <- strings.Join(args, " ")
+			w.WriteSimpleString("FULLRESYNC " + replID + " 0")
+			w.Flush()
+			if failFirst {
+				conn.Write([]byte("not-a-bulk\r\n")) //nolint:errcheck
+				return
+			}
+			conn.Write([]byte("\n\n"))                                            //nolint:errcheck
+			conn.Write([]byte("$" + strconv.Itoa(len(rdb)) + "\r\n"))             //nolint:errcheck
+			conn.Write(rdb)                                                       //nolint:errcheck
+			conn.Write([]byte("*3\r\n$3\r\nSET\r\n$5\r\nafter\r\n$3\r\nval\r\n")) //nolint:errcheck
+			for {
+				if _, err := rd.ReadValue(); err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+// TestReplicaRetriesFullSyncAndSkipsNewlineKeepalives checks two behaviours of
+// the replica handshake against a real Redis master:
+//
+//  1. When the RDB transfer fails, the replica must retry with a full sync
+//     (? -1), not a partial one from the +FULLRESYNC offset whose dataset it
+//     never loaded.
+//  2. Redis sends bare newlines to a replica waiting for the RDB during
+//     BGSAVE; the replica must skip them instead of reading an empty RDB
+//     preamble.
+func TestReplicaRetriesFullSyncAndSkipsNewlineKeepalives(t *testing.T) {
+	var rdb bytes.Buffer
+	if err := persist.WriteRDB(&rdb, []*store.Store{store.New()}); err != nil {
+		t.Fatalf("encode rdb: %v", err)
+	}
+	const replID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	psyncs := make(chan string, 8)
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			first := accepted.Add(1) == 1
+			go fakeReplMasterConn(conn, replID, rdb.Bytes(), psyncs, first)
+		}
+	}()
+
+	dbs := make([]*store.Store, 4)
+	for i := range dbs {
+		dbs[i] = store.New()
+	}
+	exp := store.NewExpirer(dbs, 10*time.Millisecond)
+	exp.Start()
+	replica, err := server.NewLoop("127.0.0.1:0", dbs)
+	if err != nil {
+		t.Fatalf("replica server: %v", err)
+	}
+	replica.SetLogger(log.New(io.Discard, "", 0))
+	replica.Expirer = exp
+	t.Cleanup(func() { replica.Close() })
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	replica.SetReplicaOf("127.0.0.1", port, "")
+	go replica.Serve()
+
+	// The first PSYNC asks for a full sync; after the failed RDB the retry must
+	// ask for a full sync again, not with the replID/offset of +FULLRESYNC.
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-psyncs:
+			if got != "? -1" {
+				t.Fatalf("PSYNC #%d args = %q, want \"? -1\"", i+1, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for PSYNC #%d", i+1)
+		}
+	}
+
+	// The second attempt loads the RDB past the newline keepalives and then
+	// applies the streamed command.
+	client := newClient(t, replica.Addr().String())
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if v := client.cmd("GET", "after"); v.Kind == resp.KindBulkString && !v.IsNull && string(v.Str) == "val" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("the replica did not apply the streamed command after the sync")
 }
 
 // TestWaitCommand checks WAIT in both I/O models: with one replica the

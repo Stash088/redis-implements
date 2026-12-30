@@ -29,6 +29,13 @@ type replPair struct {
 // syncing right away, like a server started with --replicaof does. The
 // loopMode flag picks the I/O model of both servers.
 func startReplPair(t *testing.T, loopMode bool) *replPair {
+	return startReplPairLogger(t, loopMode, nil)
+}
+
+// startReplPairLogger is startReplPair with a custom logger for the master.
+// The logger is set before Serve starts, so no connection goroutine races
+// with the assignment. When nil, the master logs are discarded.
+func startReplPairLogger(t *testing.T, loopMode bool, masterLogger *log.Logger) *replPair {
 	t.Helper()
 	dbs := make([]*store.Store, 4)
 	for i := range dbs {
@@ -47,7 +54,11 @@ func startReplPair(t *testing.T, loopMode bool) *replPair {
 	if err != nil {
 		t.Fatalf("master: %v", err)
 	}
-	master.SetLogger(log.New(io.Discard, "", 0))
+	if masterLogger != nil {
+		master.SetLogger(masterLogger)
+	} else {
+		master.SetLogger(log.New(io.Discard, "", 0))
+	}
 	master.Expirer = exp
 
 	rdbs := make([]*store.Store, 4)
@@ -359,6 +370,11 @@ func TestRoleMasterShape(t *testing.T) {
 		!strings.Contains(info, "master_replid:") ||
 		!strings.Contains(info, "repl_backlog_size:") {
 		t.Errorf("INFO replication on the master lacks the master fields: %q", info)
+	}
+	// A fresh master has no previous history: replid2 must be 40 ASCII
+	// zeros like Redis, not NUL bytes (which make INFO look binary).
+	if !strings.Contains(info, "master_replid2:"+strings.Repeat("0", 40)) {
+		t.Errorf("INFO replication master_replid2 is not 40 ASCII zeros: %q", info)
 	}
 
 	// HELLO reports the role as well: the value sits behind the "role" key.

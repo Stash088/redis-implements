@@ -212,10 +212,13 @@ func (rc *replicaClient) syncOnce() error {
 		if err != nil {
 			return fmt.Errorf("bad +FULLRESYNC offset %q", fields[2])
 		}
-		rc.setStreamID(fields[1], off)
+		// Adopt the master's ID and offset only after the RDB has loaded: if
+		// the transfer fails halfway, the replica must not request a partial
+		// resync from an offset whose dataset it never received.
 		if err := rc.receiveRDB(br); err != nil {
 			return err
 		}
+		rc.setStreamID(fields[1], off)
 	case strings.HasPrefix(line, "+CONTINUE"):
 		// The master kept our history: the stream continues from the offset
 		// we asked for. A renewed replication ID may come with the reply.
@@ -298,9 +301,19 @@ func (rc *replicaClient) replconf(br *bufio.Reader, bw *bufio.Writer, touchIO fu
 // "$<len>\r\n" followed by exactly len bytes (no trailing CRLF, like Redis
 // reads it).
 func (rc *replicaClient) receiveRDB(br *bufio.Reader) error {
-	line, err := readLine(br)
-	if err != nil {
-		return err
+	// Redis sends bare newlines to a replica waiting for the RDB while the
+	// master is busy with BGSAVE (a keepalive, so the replica does not time
+	// out). Skip them until the bulk preamble arrives.
+	var line string
+	for {
+		var err error
+		line, err = readLine(br)
+		if err != nil {
+			return err
+		}
+		if line != "" {
+			break
+		}
 	}
 	if !strings.HasPrefix(line, "$") {
 		return fmt.Errorf("bad RDB preamble %q", line)
@@ -359,7 +372,11 @@ func (rc *replicaClient) stream(br *bufio.Reader, touchIO func()) error {
 		}
 		// The offset counts every byte of the stream, the protocol traffic
 		// included: the master counted the same bytes when it fed it.
-		rc.srv.repl.offset.Add(int64(len(resp.EncodeCommand(args))))
+		// rc.off mirrors it for the PSYNC of a reconnection: the replica must
+		// ask to continue from where it is now, not from the offset of the
+		// original full sync (or a reconnect after the backlog has rolled
+		// over is refused and turns into a full resync).
+		rc.off = rc.srv.repl.offset.Add(int64(len(resp.EncodeCommand(args))))
 		switch strings.ToLower(string(args[0])) {
 		case "ping":
 			// The heartbeat of the master: nothing to apply.
